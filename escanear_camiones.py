@@ -1,0 +1,379 @@
+"""Captura en paralelo los perfiles 2D de dos SICK LMS511 instalados en un pórtico."""
+
+import argparse
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from ipaddress import IPv4Address
+import json
+import math
+from pathlib import Path
+import struct
+import sys
+import tempfile
+from threading import Event
+import time
+from typing import TextIO
+
+
+STX = b"\x02"
+ETX = b"\x03"
+START_STREAM = STX + b"sEN LMDscandata 1" + ETX
+STOP_STREAM = STX + b"sEN LMDscandata 0" + ETX
+STOP_ACK = STX + b"sEA LMDscandata 0" + ETX
+DEFAULT_IPS = {"vertical": "198.168.1.13", "horizontal": "198.168.1.12"}
+DEFAULT_PORT = 2111
+DEFAULT_TIMEOUT = 10
+DEFAULT_OUTPUT = Path("capturas")
+
+
+class CaptureError(Exception):
+    """La captura no puede continuar con ambos sensores."""
+
+    def __init__(self, message: str, sensor: str | None = None) -> None:
+        super().__init__(message)
+        self.sensor = sensor
+
+
+@dataclass
+class CaptureControls:
+    paused: Event = field(default_factory=Event)
+    stop_requested: Event = field(default_factory=Event)
+
+
+@dataclass(frozen=True)
+class CaptureResult:
+    path: Path | None
+    counts: dict[str, int]
+    error: str | None = None
+    failed_sensor: str | None = None
+    interrupted: bool = False
+
+
+def parse_lmdscandata(fields: list[bytes]) -> dict:
+    """Decodifica la cabecera y los canales de distancia CoLa A del LMS511."""
+    # Cada encoder habilitado agrega dos campos antes del número de canales DIST.
+    encoder_count = int(fields[18], 16)
+    if not 0 <= encoder_count <= 3:
+        raise ValueError("cantidad de encoders fuera de rango")
+
+    channel_count_index = 19 + 2 * encoder_count
+    channel_count = int(fields[channel_count_index], 16)
+    if not 1 <= channel_count <= 5:
+        raise ValueError("se esperaban entre uno y cinco canales de distancia")
+
+    channels = {}
+    cursor = channel_count_index + 1
+    for _ in range(channel_count):
+        raw_name, raw_scale, raw_offset, raw_start, raw_step, raw_count = fields[cursor:cursor + 6]
+        name = raw_name.decode("ascii")
+        if name not in ("DIST1", "DIST2", "DIST3", "DIST4", "DIST5") or name in channels:
+            raise ValueError(f"canal de distancia inesperado ({name})")
+
+        # Los dos primeros campos son IEEE 754 y el ángulo inicial es un entero con signo.
+        scale, offset, start_angle = struct.unpack(
+            ">ffi", struct.pack(">III", int(raw_scale, 16), int(raw_offset, 16), int(raw_start, 16))
+        )
+        if not math.isfinite(scale) or scale <= 0 or not math.isfinite(offset):
+            raise ValueError(f"escala inválida en {name}")
+
+        angle_step = int(raw_step, 16)
+        sample_count = int(raw_count, 16)
+        first_sample = cursor + 6
+        cursor = first_sample + sample_count
+        if not 0 < angle_step <= 0xFFFF or not 0 < sample_count <= 0xFFFF:
+            raise ValueError(f"paso angular o cantidad de muestras inválidos en {name}")
+        if cursor >= len(fields):  # Tras las distancias debe aparecer el contador de canales RSSI.
+            raise ValueError(f"faltan campos al final de {name}")
+
+        samples = [int(value, 16) for value in fields[first_sample:cursor]]
+        if min(samples) < 0 or max(samples) > 0xFFFF:
+            raise ValueError(f"muestra de distancia fuera de rango en {name}")
+        channels[name] = {
+            "start_angle_deg": start_angle / 10_000,
+            "angle_step_deg": angle_step / 10_000,
+            "distances_mm": [value * scale + offset if value >= 16 else None for value in samples],
+        }
+
+    return {
+        "serial_number": int(fields[4], 16),
+        "telegram_counter": int(fields[7], 16),
+        "scan_counter": int(fields[8], 16),
+        "sensor_scan_start_us": int(fields[9], 16),
+        "sensor_transmission_us": int(fields[10], 16),
+        "distance_channels": channels,
+    }
+
+
+async def read_scan(reader: asyncio.StreamReader) -> tuple[int, int, dict]:
+    while True:
+        telegram = await reader.readuntil(ETX)
+        received_monotonic_ns = time.monotonic_ns()
+        received_unix_ns = time.time_ns()
+        _, start, payload = telegram[:-1].rpartition(STX)
+        if not start:
+            continue
+
+        fields = payload.split()
+        if fields[:1] == [b"sFA"]:
+            error = payload.decode("ascii", errors="replace")
+            raise CaptureError(f"SOPAS devolvió {error}.")
+        if fields[:2] == [b"sEA", b"LMDscandata"] and fields[2:] != [b"1"]:
+            raise CaptureError("El sensor rechazó la suscripción a LMDscandata.")
+        if len(fields) >= 2 and fields[0] in (b"sSN", b"sRA") and fields[1] == b"LMDscandata":
+            return received_monotonic_ns, received_unix_ns, parse_lmdscandata(fields)
+
+
+async def stop_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        async with asyncio.timeout(1):
+            writer.write(STOP_STREAM)
+            await writer.drain()
+            # Consume los escaneos en tránsito antes de que el sensor confirme el cierre.
+            while not (await reader.readuntil(ETX)).endswith(STOP_ACK):
+                pass
+    except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        pass
+    finally:
+        writer.close()
+        with suppress(OSError, TimeoutError):
+            async with asyncio.timeout(1):
+                await writer.wait_closed()
+
+
+async def sensor_scans(
+    orientation: str,
+    ip: str,
+    port: int,
+    timeout: float,
+    connections: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]],
+) -> AsyncIterator[tuple[int, int, dict]]:
+    endpoint = f"{orientation.capitalize()} ({ip}:{port})"
+    waiting_for = "la conexión"
+    try:
+        async with asyncio.timeout(timeout):
+            reader, writer = await asyncio.open_connection(ip, port)
+            connections.append((reader, writer))
+            writer.write(START_STREAM)
+            await writer.drain()
+
+        waiting_for = "un escaneo"
+        while True:
+            async with asyncio.timeout(timeout):
+                scan = await read_scan(reader)
+            yield scan
+    except TimeoutError as exc:
+        raise CaptureError(f"{endpoint} agotó la espera de {timeout:g} s por {waiting_for}.", orientation) from exc
+    except asyncio.IncompleteReadError as exc:
+        raise CaptureError(f"{endpoint} cerró la conexión durante la captura.", orientation) from exc
+    except (IndexError, ValueError, struct.error, asyncio.LimitOverrunError) as exc:
+        raise CaptureError(f"{endpoint} envió un telegrama inválido. {exc}", orientation) from exc
+    except (CaptureError, OSError) as exc:
+        raise CaptureError(f"{endpoint}. {exc}", orientation) from exc
+
+
+async def simulate_scans(orientation: str) -> AsyncIterator[tuple[int, int, dict]]:
+    """Genera perfiles 2D para probar el panel y el guardado sin hardware."""
+    start_angle, step, sample_count = -5.0, 0.5, 381
+    angles = [math.radians(start_angle + index * step) for index in range(sample_count)]
+    rays = [(math.cos(angle), math.sin(angle)) for angle in angles]
+    vertical = orientation == "vertical"
+    backdrop = 5.6 if vertical else 10.2
+    start_ns = time.monotonic_ns()
+    counter = 0
+    while True:
+        received_ns = time.monotonic_ns()
+        simulated_us = (received_ns - start_ns) // 1_000
+        phase = simulated_us / 1_000_000 % 16
+        truck_depth = (1.8 if phase < 5 else 2.2) if vertical else 8.8 - 0.64 * phase
+        truck_center = 0.30 * math.sin(phase / 3)
+        distances = []
+        for dx, dy in rays:
+            if dy <= 0.03:
+                distances.append(None)
+                continue
+            wall = 4.5 / abs(dx) if abs(dx) > 0.001 else math.inf
+            distance = min(wall, backdrop / dy)
+            truck = truck_depth / dy
+            if 2.5 < phase < 10.5 and abs(truck * dx - truck_center) < 1.2:
+                distance = min(distance, truck)
+            distances.append(round(distance * 1_000))
+
+        scan = {
+            "simulated": True,
+            "serial_number": None,
+            "telegram_counter": counter,
+            "scan_counter": counter,
+            "sensor_scan_start_us": simulated_us % (1 << 32),
+            "sensor_transmission_us": simulated_us % (1 << 32),
+            "distance_channels": {
+                "DIST1": {"start_angle_deg": start_angle, "angle_step_deg": step, "distances_mm": distances},
+            },
+        }
+        yield received_ns, time.time_ns(), scan
+        counter = (counter + 1) % (1 << 16)
+        await asyncio.sleep(0.04)
+
+
+async def capture(
+    sensors: dict[str, str],
+    output: TextIO,
+    counts: dict[str, int],
+    *,
+    port: int,
+    timeout: float,
+    duration: float | None,
+    controls: CaptureControls | None = None,
+    on_scan: Callable[[dict, bool], None] | None = None,
+    demo: bool = False,
+) -> None:
+    if controls is not None and controls.stop_requested.is_set():
+        return
+    start_ns = time.monotonic_ns()
+    both_ready = asyncio.Event()
+    receiving = set()
+    connections: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
+
+    async def record_sensor(orientation: str, ip: str) -> None:
+        source = simulate_scans(orientation) if demo else sensor_scans(orientation, ip, port, timeout, connections)
+        async for received_ns, unix_ns, scan in source:
+            if controls is not None and controls.stop_requested.is_set():
+                return
+            record = {
+                "sensor": orientation,
+                "ip": None if demo else ip,
+                "received_unix_ns": unix_ns,
+                "elapsed_ns": received_ns - start_ns,
+                **scan,
+            }
+            saved = controls is None or not controls.paused.is_set()
+            if saved:
+                output.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+                counts[orientation] += 1
+            if on_scan is not None:
+                on_scan(record, saved)
+            receiving.add(orientation)
+            if len(receiving) == len(sensors):
+                both_ready.set()
+
+    async def stop_after(seconds: float) -> None:
+        await both_ready.wait()
+        await asyncio.sleep(seconds)
+
+    async def wait_for_stop(stop_requested: Event) -> None:
+        while not stop_requested.is_set():
+            await asyncio.sleep(0.05)
+
+    tasks = [asyncio.create_task(record_sensor(orientation, ip)) for orientation, ip in sensors.items()]
+    if duration is not None:
+        tasks.append(asyncio.create_task(stop_after(duration)))
+    if controls is not None:
+        tasks.append(asyncio.create_task(wait_for_stop(controls.stop_requested)))
+
+    try:
+        completed, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in completed:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*(stop_stream(reader, writer) for reader, writer in connections))
+
+
+def run_session(
+    sensors: dict[str, str],
+    directory: Path,
+    *,
+    port: int = DEFAULT_PORT,
+    timeout: float = DEFAULT_TIMEOUT,
+    duration: float | None = None,
+    controls: CaptureControls | None = None,
+    on_open: Callable[[Path], None] | None = None,
+    on_scan: Callable[[dict, bool], None] | None = None,
+    demo: bool = False,
+) -> CaptureResult:
+    counts = dict.fromkeys(sensors, 0)
+    saved_path = None
+    interrupted = False
+    if demo:
+        directory = directory / "demo"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        timestamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        session = Path(tempfile.mkdtemp(prefix=f"{timestamp}-", dir=directory))
+        partial = session / "escaneos.incompletos.jsonl"
+        with partial.open("x", encoding="utf-8", newline="\n") as output:
+            saved_path = partial
+            if on_open is not None:
+                on_open(partial)
+            try:
+                asyncio.run(capture(
+                    sensors, output, counts, port=port, timeout=timeout, duration=duration,
+                    controls=controls, on_scan=on_scan, demo=demo,
+                ))
+            except KeyboardInterrupt:
+                interrupted = True
+            if not all(counts.values()):
+                raise CaptureError("Se detuvo antes de registrar escaneos de ambos sensores.")
+        saved_path = partial.rename(session / "escaneos.jsonl")
+    except CaptureError as exc:
+        return CaptureResult(saved_path, counts, str(exc), exc.sensor, interrupted)
+    except OSError as exc:
+        return CaptureResult(saved_path, counts, str(exc), interrupted=interrupted)
+    return CaptureResult(saved_path, counts, interrupted=interrupted)
+
+
+def positive_seconds(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("indique un número de segundos mayor que cero")
+    return seconds
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ip-vertical", type=IPv4Address, default=DEFAULT_IPS["vertical"], help="IP vertical (%(default)s)")
+    parser.add_argument("--ip-horizontal", type=IPv4Address, default=DEFAULT_IPS["horizontal"], help="IP horizontal (%(default)s)")
+    parser.add_argument("--puerto", type=int, default=DEFAULT_PORT, help="puerto TCP CoLa A (%(default)s)")
+    parser.add_argument("--duracion", type=positive_seconds, help="segundos de captura desde que ambos sensores envían")
+    parser.add_argument(
+        "--espera", type=positive_seconds, default=DEFAULT_TIMEOUT,
+        help="espera máxima de conexión o escaneo en segundos (%(default)s)",
+    )
+    parser.add_argument("--salida", type=Path, default=DEFAULT_OUTPUT, help="directorio de sesiones (%(default)s)")
+    args = parser.parse_args()
+    if not 1 <= args.puerto <= 65535:
+        parser.error("--puerto debe estar entre 1 y 65535")
+    if args.ip_vertical == args.ip_horizontal:
+        parser.error("cada sensor requiere una dirección IP distinta")
+
+    sensors = {"vertical": str(args.ip_vertical), "horizontal": str(args.ip_horizontal)}
+    seen = set()
+
+    def announce_scan(record: dict, saved: bool) -> None:
+        orientation = record["sensor"]
+        if orientation not in seen:
+            seen.add(orientation)
+            print(f"{orientation.capitalize()} ({record['ip']}:{args.puerto}) está enviando escaneos.", flush=True)
+            if seen == sensors.keys():
+                print("Ambos sensores en captura.", flush=True)
+
+    result = run_session(
+        sensors, args.salida, port=args.puerto, timeout=args.espera, duration=args.duracion,
+        on_open=lambda _: print(f"Conectando a ambos LMS511 por TCP {args.puerto}.", flush=True),
+        on_scan=announce_scan,
+    )
+    if result.error:
+        print(f"Captura incompleta. {result.error}", file=sys.stderr)
+    elif result.interrupted:
+        print("\nCaptura detenida por el operador.", flush=True)
+    if result.path is not None:
+        summary = ", ".join(f"{name} {count}" for name, count in result.counts.items())
+        print(f"{result.path} ({summary})", flush=True)
+    return int(result.error is not None)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
