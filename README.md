@@ -35,6 +35,24 @@ Espera el mensaje `Ambos sensores en captura` antes de que el camión entre bajo
 
 `--ip-vertical`, `--ip-horizontal` y `--puerto` permiten cambiar los destinos. `--espera` configura el máximo de segundos por conexión o por escaneo. `--salida` cambia la carpeta de destino. Consulta `--help` para ver los valores predeterminados.
 
+## Guardar en PostgreSQL
+
+Aplica [bbdd/esquema.sql](bbdd/esquema.sql) a la base local y asegúrate de que el cliente `psql` esté en el PATH. Usa el rol con el que instalaste el esquema o uno con permisos sobre `esc_camiones` y para crear tablas temporales. La conexión usa `127.0.0.1` y la base `bulk_camiones` por defecto. Puedes cambiar el destino con `PGHOST`, `PGPORT`, `PGDATABASE` y `PGUSER`. Si el servidor pide contraseña, configúrala en `%APPDATA%\postgresql\pgpass.conf` o indica un archivo con `PGPASSFILE`.
+
+Ejecuta la consola o el panel con `--postgres` para cargar automáticamente cada sesión al cerrarla.
+
+```powershell
+$env:PGUSER = "postgres"
+python .\escanear_camiones.py --postgres
+python .\orquestador_gui.py --postgres
+```
+
+La carga guarda en una transacción los perfiles registrados y sus ecos, tanto en sesiones completas como incompletas. El programa muestra el identificador de la sesión en PostgreSQL y conserva el JSONL local. Si la carga falla, puedes corregir la conexión e importar ese archivo cerrado desde su carpeta de sesión. Repetir la carga del mismo archivo devuelve el mismo identificador.
+
+```powershell
+python .\escanear_camiones.py --importar-jsonl ".\capturas\<sesión>\escaneos.jsonl"
+```
+
 ## Leer una captura
 
 Cada sesión crea `capturas/<sesión>/escaneos.jsonl`, con una línea JSON por escaneo de cualquiera de los dos sensores. Si se pierde una conexión o falta un sensor, la sesión termina con error y conserva los datos en `escaneos.incompletos.jsonl`.

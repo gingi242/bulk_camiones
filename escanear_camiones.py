@@ -4,12 +4,17 @@ import argparse
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
+import csv
 from dataclasses import dataclass, field
+from hashlib import sha256
 from ipaddress import IPv4Address
 import json
 import math
+import os
 from pathlib import Path
+from shutil import which
 import struct
+import subprocess
 import sys
 import tempfile
 from threading import Event
@@ -27,6 +32,19 @@ DEFAULT_PORT = 2111
 DEFAULT_TIMEOUT = 10
 DEFAULT_OUTPUT = Path("capturas")
 
+POSTGRES_IMPORT_SQL = r"""
+\encoding UTF8
+BEGIN;
+CREATE TEMP TABLE lineas_captura (
+    linea bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    registro jsonb NOT NULL
+) ON COMMIT DROP;
+\copy pg_temp.lineas_captura (registro) FROM PSTDIN WITH (FORMAT csv, ENCODING 'UTF8')
+SELECT id_sesion
+FROM esc_camiones.importar_sesion(:'codigo', :'archivo', :'sha256', :'demo'::boolean);
+COMMIT;
+"""
+
 
 class CaptureError(Exception):
     """La captura no puede continuar con ambos sensores."""
@@ -34,6 +52,10 @@ class CaptureError(Exception):
     def __init__(self, message: str, sensor: str | None = None) -> None:
         super().__init__(message)
         self.sensor = sensor
+
+
+class PostgresImportError(Exception):
+    """No se pudo confirmar la importación de la captura."""
 
 
 @dataclass
@@ -49,6 +71,8 @@ class CaptureResult:
     error: str | None = None
     failed_sensor: str | None = None
     interrupted: bool = False
+    postgres_session_id: int | None = None
+    postgres_error: str | None = None
 
 
 def parse_lmdscandata(fields: list[bytes]) -> dict:
@@ -282,6 +306,54 @@ async def capture(
         await asyncio.gather(*(stop_stream(reader, writer) for reader, writer in connections))
 
 
+def import_capture(path: Path) -> int:
+    """Importa una captura cerrada y devuelve su identificador en PostgreSQL."""
+    psql = which("psql")
+    if psql is None:
+        raise PostgresImportError("No se encontró psql en el PATH.")
+
+    env = os.environ.copy()
+    env.setdefault("PGHOST", "127.0.0.1")
+    env.setdefault("PGDATABASE", "bulk_camiones")
+    env.setdefault("PGCONNECT_TIMEOUT", "5")
+    digest = sha256()
+    try:
+        path = path.resolve()
+        if path.name not in ("escaneos.jsonl", "escaneos.incompletos.jsonl"):
+            raise PostgresImportError("Indica un archivo escaneos.jsonl o escaneos.incompletos.jsonl.")
+
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "importar.sql"
+            script.write_text(POSTGRES_IMPORT_SQL, encoding="utf-8")
+            with tempfile.TemporaryFile("w+", encoding="utf-8", newline="") as data:
+                writer = csv.writer(data, quoting=csv.QUOTE_ALL, lineterminator="\n")
+                with path.open("rb") as source:
+                    for line in source:
+                        digest.update(line)
+                        writer.writerow([line.decode("utf-8").rstrip("\r\n")])
+                data.seek(0)
+
+                result = subprocess.run(
+                    [psql, "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
+                     "-v", f"codigo={path.parent.name}", "-v", f"archivo={path.name}",
+                     "-v", f"sha256={digest.hexdigest()}", "-v", f"demo={path.parent.parent.name == 'demo'}",
+                     "-f", str(script)],
+                    stdin=data, capture_output=True, encoding="utf-8", errors="replace", env=env,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                )
+    except (OSError, UnicodeError) as exc:
+        raise PostgresImportError(str(exc)) from exc
+    except KeyboardInterrupt as exc:
+        raise PostgresImportError("Se interrumpió la carga en PostgreSQL.") from exc
+
+    if result.returncode:
+        raise PostgresImportError(result.stderr.strip() or f"psql terminó con código {result.returncode}.")
+    try:
+        return int(result.stdout.strip())
+    except ValueError as exc:
+        raise PostgresImportError("PostgreSQL no devolvió el identificador de sesión.") from exc
+
+
 def run_session(
     sensors: dict[str, str],
     directory: Path,
@@ -293,10 +365,12 @@ def run_session(
     on_open: Callable[[Path], None] | None = None,
     on_scan: Callable[[dict, bool], None] | None = None,
     demo: bool = False,
+    postgres: bool = False,
 ) -> CaptureResult:
     counts = dict.fromkeys(sensors, 0)
     saved_path = None
     interrupted = False
+    error = failed_sensor = None
     if demo:
         directory = directory / "demo"
     try:
@@ -319,10 +393,21 @@ def run_session(
                 raise CaptureError("Se detuvo antes de registrar escaneos de ambos sensores.")
         saved_path = partial.rename(session / "escaneos.jsonl")
     except CaptureError as exc:
-        return CaptureResult(saved_path, counts, str(exc), exc.sensor, interrupted)
+        error, failed_sensor = str(exc), exc.sensor
     except OSError as exc:
-        return CaptureResult(saved_path, counts, str(exc), interrupted=interrupted)
-    return CaptureResult(saved_path, counts, interrupted=interrupted)
+        error = str(exc)
+
+    postgres_session_id = postgres_error = None
+    if postgres and saved_path is not None:
+        try:
+            postgres_session_id = import_capture(saved_path)
+        except PostgresImportError as exc:
+            postgres_error = str(exc)
+
+    return CaptureResult(
+        saved_path, counts, error, failed_sensor, interrupted,
+        postgres_session_id=postgres_session_id, postgres_error=postgres_error,
+    )
 
 
 def positive_seconds(value: str) -> float:
@@ -343,7 +428,19 @@ def main() -> int:
         help="espera máxima de conexión o escaneo en segundos (%(default)s)",
     )
     parser.add_argument("--salida", type=Path, default=DEFAULT_OUTPUT, help="directorio de sesiones (%(default)s)")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--postgres", action="store_true", help="carga la captura en PostgreSQL al cerrarla")
+    storage.add_argument("--importar-jsonl", type=Path, metavar="ARCHIVO", help="carga una captura JSONL cerrada")
     args = parser.parse_args()
+    if args.importar_jsonl is not None:
+        try:
+            session_id = import_capture(args.importar_jsonl)
+        except PostgresImportError as exc:
+            print(f"Error de PostgreSQL. {exc}", file=sys.stderr)
+            return 1
+        print(f"Sesión {session_id} en PostgreSQL.", flush=True)
+        return 0
+
     if not 1 <= args.puerto <= 65535:
         parser.error("--puerto debe estar entre 1 y 65535")
     if args.ip_vertical == args.ip_horizontal:
@@ -363,7 +460,7 @@ def main() -> int:
     result = run_session(
         sensors, args.salida, port=args.puerto, timeout=args.espera, duration=args.duracion,
         on_open=lambda _: print(f"Conectando a ambos LMS511 por TCP {args.puerto}.", flush=True),
-        on_scan=announce_scan,
+        on_scan=announce_scan, postgres=args.postgres,
     )
     if result.error:
         print(f"Captura incompleta. {result.error}", file=sys.stderr)
@@ -372,7 +469,11 @@ def main() -> int:
     if result.path is not None:
         summary = ", ".join(f"{name} {count}" for name, count in result.counts.items())
         print(f"{result.path} ({summary})", flush=True)
-    return int(result.error is not None)
+    if result.postgres_session_id is not None:
+        print(f"Sesión {result.postgres_session_id} en PostgreSQL.", flush=True)
+    if result.postgres_error:
+        print(f"Error de PostgreSQL. {result.postgres_error}", file=sys.stderr)
+    return int(result.error is not None or result.postgres_error is not None)
 
 
 if __name__ == "__main__":

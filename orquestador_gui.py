@@ -1,5 +1,6 @@
 """Panel de control y visualización en vivo de los perfiles LMS511."""
 
+import argparse
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -239,8 +240,9 @@ class SensorPanel(ttk.Frame):
 
 
 class OrchestratorGUI:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, *, postgres: bool = False) -> None:
         self.root = root
+        self.postgres = postgres
         root.title("Orquestador de escaneo de camiones")
         root.geometry(f"{min(1210, root.winfo_screenwidth() - 40)}x{min(776, root.winfo_screenheight() - 80)}")
         root.minsize(900, 640)
@@ -460,18 +462,19 @@ class OrchestratorGUI:
         self._sync_controls()
         Thread(
             target=self._run_capture, name="captura-lms511",
-            args=(sensors, directory, port, timeout, self.controls, self.live, self.events, demo),
+            args=(sensors, directory, port, timeout, self.controls, self.live, self.events, demo, self.postgres),
         ).start()
 
     @staticmethod
     def _run_capture(
         sensors: dict[str, str], directory: Path, port: int, timeout: float,
         controls: CaptureControls, live: LiveScans, events: SimpleQueue[Path | CaptureResult], demo: bool,
+        postgres: bool = False,
     ) -> None:
         try:
             result = run_session(
                 sensors, directory, port=port, timeout=timeout, controls=controls,
-                on_open=events.put, on_scan=live.record, demo=demo,
+                on_open=events.put, on_scan=live.record, demo=demo, postgres=postgres,
             )
         except Exception as exc:
             if sys.stderr is not None:
@@ -550,8 +553,14 @@ class OrchestratorGUI:
         if result.error:
             self._status("Captura incompleta", RED)
             self._log(result.error, "error")
+        elif result.postgres_error:
+            self._status("Error de PostgreSQL", RED)
         else:
             self._status("Captura guardada", GREEN)
+        if result.postgres_error:
+            self._log(f"Error de PostgreSQL. {result.postgres_error}", "error")
+        elif result.postgres_session_id is not None:
+            self._log(f"Sesión {result.postgres_session_id} en PostgreSQL.")
         if self.path is not None:
             counts = "  ·  ".join(f"{sensor} {count}" for sensor, count in result.counts.items())
             self._log(f"{self.path.name}  ·  {counts}" if counts else self.path.name)
@@ -587,8 +596,11 @@ class OrchestratorGUI:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--postgres", action="store_true", help="carga cada captura en PostgreSQL al cerrarla")
+    args = parser.parse_args()
     root = tk.Tk()
-    OrchestratorGUI(root)
+    OrchestratorGUI(root, postgres=args.postgres)
     root.mainloop()
 
 
