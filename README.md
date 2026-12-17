@@ -7,7 +7,7 @@ El script registra los perfiles 2D de ambos sensores durante una pasada manual p
 | Vertical | `198.168.1.13` | Escaneo de arriba hacia abajo |
 | Horizontal | `198.168.1.12` | Escaneo en el plano horizontal |
 
-La adquisición usa `LMDscandata` en CoLa A por TCP `2111`. Los sensores deben estar en modo de medición. [Manual de SICK LMS5xx](https://www.sick.com/media/docs/4/14/514/operating_instructions_lms5xx_2d_lidar_sensors_en_im0037514.pdf#page=154)
+La adquisición usa `LMDscandata` por TCP y admite CoLa A y CoLa B. Los puertos habituales son `2111` y `2112`. Los sensores deben estar en modo de medición. [Manual de SICK LMS5xx](https://www.sick.com/media/docs/4/14/514/operating_instructions_lms5xx_2d_lidar_sensors_en_im0037514.pdf#page=154)
 
 ## Orquestador gráfico
 
@@ -17,7 +17,7 @@ Abre el panel con Python 3.11 o superior y Tkinter, incluido en la instalación 
 python .\orquestador_gui.py
 ```
 
-1. Selecciona **Sensores LMS511**. El panel busca sensores en la red local al abrirse. Pulsa **Buscar sensores** para repetir la búsqueda. Elige una IP en cada lista o escríbela manualmente para asignar los sensores vertical y horizontal. Usa **Puerto CoLa A** para indicar el puerto TCP que comparten, por defecto 2111.
+1. Selecciona **Sensores LMS511**. El panel busca sensores en la red local al abrirse. Pulsa **Buscar sensores** para repetir la búsqueda. Elige una IP en cada lista o escríbela manualmente para asignar los sensores vertical y horizontal. Usa **Puerto TCP** para indicar el puerto que comparten. El registro muestra el puerto y el dialecto cuando la búsqueda confirma la respuesta CoLa.
 2. Los perfiles se actualizan en cuanto hay lecturas, incluso con el pórtico vacío. Revisa la carpeta de capturas y pulsa **Iniciar captura** para empezar a guardar. El estado **Grabando** aparece cuando la sesión recibe lecturas de los dos sensores.
 3. Usa **Pausar guardado** para dejar de escribir el archivo mientras sigues viendo los perfiles. **Reanudar guardado** continúa en la misma sesión. Pulsa **Detener** al terminar la pasada para cerrar el archivo. La vista en vivo sigue activa.
 
@@ -25,7 +25,7 @@ El panel muestra la frecuencia de recepción, los escaneos recibidos y guardados
 
 Arrastra el separador entre los perfiles y el **Registro de actividad** para cambiar la altura del registro. Allí se muestran el estado general que responde cada LMS511, los cambios de salud informados en los perfiles, los avisos de suciedad y las desconexiones. [Estados de los LMS5xx](https://www.sick.com/media/docs/4/14/514/operating_instructions_lms5xx_2d_lidar_sensors_en_im0037514.pdf#page=155)
 
-La búsqueda usa AutoIP por UDP 30718 en el segmento local. El puerto CoLa A elegido se usa para leer la identificación y los perfiles. La asignación manual también permite usar sensores accesibles por IP fuera del segmento. [Descubrimiento SICK](https://sickag.github.io/sick_lidar_developer_guide/shared-features/device-discovery/)
+La búsqueda AutoIP usa UDP 30718 en el segmento local y procesa respuestas XML y binarias. También consulta los dispositivos SICK que ya figuran en la tabla de vecinos del equipo. Si aparece **sin conexión CoLa confirmada**, compara la IP y la máscara que muestra SOPAS con las subredes de los adaptadores que lista el registro. Usa el puerto TCP confirmado para abrir los perfiles. [Descubrimiento SICK](https://sickag.github.io/sick_lidar_developer_guide/shared-features/device-discovery/)
 
 Selecciona **Simulación** para practicar con perfiles generados por el programa. Las sesiones simuladas quedan en la subcarpeta `demo` del destino y llevan `simulated: true` en cada registro.
 

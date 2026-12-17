@@ -181,6 +181,7 @@ class DiscoveryResult:
     devices: list[DiscoveredSensor]
     port: int
     error: str | None = None
+    notices: tuple[str, ...] = ()
 
 
 def monitor_sensors(
@@ -496,7 +497,7 @@ class OrchestratorGUI:
         fields = (
             ("IP vertical", self.ips["vertical"], 15),
             ("IP horizontal", self.ips["horizontal"], 15),
-            ("Puerto CoLa A", self.port, 7),
+            ("Puerto TCP", self.port, 7),
             ("Espera (s)", self.timeout, 7),
         )
         for column, (name, variable, width) in enumerate(fields, 1):
@@ -588,7 +589,7 @@ class OrchestratorGUI:
     def _port(self) -> int:
         port = int(self.port.get())
         if not 1 <= port <= 65535:
-            raise ValueError("El puerto CoLa A debe estar entre 1 y 65535.")
+            raise ValueError("El puerto TCP debe estar entre 1 y 65535.")
         return port
 
     def _assigned_ips(self) -> dict[str, str]:
@@ -606,21 +607,22 @@ class OrchestratorGUI:
         try:
             port = self._port()
         except ValueError:
-            self._log("Indica un puerto CoLa A válido antes de buscar sensores.", "error")
+            self._log("Indica un puerto TCP válido antes de buscar sensores.", "error")
             return
 
         known = tuple(self._assigned_ips().values())
         self.discovering = True
         self._sync_controls()
-        self._log(f"Buscando sensores SICK en la red local. Puerto CoLa A {port}.")
+        self._log(f"Buscando sensores SICK en la red local. Puerto TCP solicitado {port}.")
 
         def search() -> None:
+            notices: list[str] = []
             try:
-                devices = discover_sensors(port, known)
+                devices = discover_sensors(port, known, notice=notices.append)
             except (OSError, RuntimeError) as exc:
-                self.events.put(DiscoveryResult([], port, str(exc)))
+                self.events.put(DiscoveryResult([], port, str(exc), tuple(notices)))
             else:
-                self.events.put(DiscoveryResult(devices, port))
+                self.events.put(DiscoveryResult(devices, port, notices=tuple(notices)))
 
         Thread(target=search, name="descubrimiento-sick", daemon=True).start()
 
@@ -629,14 +631,16 @@ class OrchestratorGUI:
         for widget in self.sensor_inputs.values():
             widget.configure(values=tuple(device.ip for device in result.devices))
         self._sync_controls()
+        for notice in result.notices:
+            self._log(notice)
         if result.error:
             self._log(f"Error de descubrimiento. {result.error}", "error")
         elif not result.devices:
-            self._log("No se encontraron sensores SICK. Puedes introducir sus IP directamente.", "warning")
+            self._log("No se encontraron sensores por Ethernet. Puedes usar las IP que muestra SOPAS.", "warning")
         else:
             for device in result.devices:
-                model = device.model or f"SICK AutoIP, sin identificación CoLa A en TCP {result.port}"
-                self._log(f"{device.ip} · {model}")
+                level = "info" if device.port == result.port else "warning"
+                self._log(device.describe(), level)
             self._log("Selecciona las IP en las listas vertical y horizontal.")
 
     def _request_preview(self, *_args) -> None:

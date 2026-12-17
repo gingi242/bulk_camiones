@@ -21,11 +21,8 @@ from threading import Event
 import time
 from typing import TextIO
 
-from sensores_sick import ETX, STX, discover_sensors, read_variable
+from sensores_sick import ColaConnection, cola_dialects, discover_sensors, split_telegram
 
-START_STREAM = STX + b"sEN LMDscandata 1" + ETX
-STOP_STREAM = STX + b"sEN LMDscandata 0" + ETX
-STOP_ACK = STX + b"sEA LMDscandata 0" + ETX
 DEFAULT_IPS = {"vertical": "198.168.1.13", "horizontal": "198.168.1.12"}
 DEFAULT_PORT = 2111
 DEFAULT_TIMEOUT = 10
@@ -33,6 +30,10 @@ DEFAULT_OUTPUT = Path("capturas")
 
 Scan = tuple[int, int, dict]
 ScanSource = Callable[[str, str], AsyncGenerator[Scan, None]]
+
+# Cabecera del LMS5xx sin los nombres ASCII del comando y la variable.
+BINARY_SCAN_HEADER = struct.Struct(">4xIBBHHII14xH")
+BINARY_CHANNEL_HEADER = struct.Struct(">5sffiHH")
 
 POSTGRES_IMPORT_SQL = r"""
 \encoding UTF8
@@ -77,6 +78,26 @@ class CaptureResult:
     postgres_error: str | None = None
 
 
+def add_distance_channel(
+    channels: dict, raw_name: bytes, scale: float, offset: float, start_angle: int,
+    angle_step: int, samples: list[int] | tuple[int, ...],
+) -> None:
+    name = raw_name.decode("ascii")
+    if name not in ("DIST1", "DIST2", "DIST3", "DIST4", "DIST5") or name in channels:
+        raise ValueError(f"canal de distancia inesperado ({name})")
+    if not math.isfinite(scale) or scale <= 0 or not math.isfinite(offset):
+        raise ValueError(f"escala inválida en {name}")
+    if not 0 < angle_step <= 0xFFFF or not 0 < len(samples) <= 0xFFFF:
+        raise ValueError(f"paso angular o cantidad de muestras inválidos en {name}")
+    if min(samples) < 0 or max(samples) > 0xFFFF:
+        raise ValueError(f"muestra de distancia fuera de rango en {name}")
+    channels[name] = {
+        "start_angle_deg": start_angle / 10_000,
+        "angle_step_deg": angle_step / 10_000,
+        "distances_mm": [value * scale + offset if value >= 16 else None for value in samples],
+    }
+
+
 def parse_lmdscandata(fields: list[bytes]) -> dict:
     """Decodifica la cabecera y los canales de distancia CoLa A del LMS511."""
     # Cada encoder habilitado agrega dos campos antes del número de canales DIST.
@@ -93,34 +114,20 @@ def parse_lmdscandata(fields: list[bytes]) -> dict:
     cursor = channel_count_index + 1
     for _ in range(channel_count):
         raw_name, raw_scale, raw_offset, raw_start, raw_step, raw_count = fields[cursor:cursor + 6]
-        name = raw_name.decode("ascii")
-        if name not in ("DIST1", "DIST2", "DIST3", "DIST4", "DIST5") or name in channels:
-            raise ValueError(f"canal de distancia inesperado ({name})")
-
         # Los dos primeros campos son IEEE 754 y el ángulo inicial es un entero con signo.
         scale, offset, start_angle = struct.unpack(
             ">ffi", struct.pack(">III", int(raw_scale, 16), int(raw_offset, 16), int(raw_start, 16))
         )
-        if not math.isfinite(scale) or scale <= 0 or not math.isfinite(offset):
-            raise ValueError(f"escala inválida en {name}")
-
         angle_step = int(raw_step, 16)
         sample_count = int(raw_count, 16)
         first_sample = cursor + 6
         cursor = first_sample + sample_count
-        if not 0 < angle_step <= 0xFFFF or not 0 < sample_count <= 0xFFFF:
-            raise ValueError(f"paso angular o cantidad de muestras inválidos en {name}")
+        if not 0 < sample_count <= 0xFFFF:
+            raise ValueError("cantidad de muestras fuera de rango")
         if cursor >= len(fields):  # Tras las distancias debe aparecer el contador de canales RSSI.
-            raise ValueError(f"faltan campos al final de {name}")
-
+            raise ValueError(f"faltan campos al final de {raw_name!r}")
         samples = [int(value, 16) for value in fields[first_sample:cursor]]
-        if min(samples) < 0 or max(samples) > 0xFFFF:
-            raise ValueError(f"muestra de distancia fuera de rango en {name}")
-        channels[name] = {
-            "start_angle_deg": start_angle / 10_000,
-            "angle_step_deg": angle_step / 10_000,
-            "distances_mm": [value * scale + offset if value >= 16 else None for value in samples],
-        }
+        add_distance_channel(channels, raw_name, scale, offset, start_angle, angle_step, samples)
 
     return {
         "serial_number": int(fields[4], 16),
@@ -133,40 +140,71 @@ def parse_lmdscandata(fields: list[bytes]) -> dict:
     }
 
 
-async def read_scan(reader: asyncio.StreamReader) -> Scan:
+def parse_binary_lmdscandata(data: bytes) -> dict:
+    serial, status, reserved, telegram_count, scan_count, scan_start, transmission, encoder_count = (
+        BINARY_SCAN_HEADER.unpack_from(data)
+    )
+    if encoder_count > 3:
+        raise ValueError("cantidad de encoders fuera de rango")
+    cursor = BINARY_SCAN_HEADER.size + encoder_count * 6
+    (channel_count,) = struct.unpack_from(">H", data, cursor)
+    if not 1 <= channel_count <= 5:
+        raise ValueError("se esperaban entre uno y cinco canales de distancia")
+    channels = {}
+    cursor += 2
+    for _ in range(channel_count):
+        name, scale, offset, start_angle, angle_step, count = BINARY_CHANNEL_HEADER.unpack_from(data, cursor)
+        cursor += BINARY_CHANNEL_HEADER.size
+        samples = struct.unpack_from(f">{count}H", data, cursor)
+        cursor += 2 * count
+        add_distance_channel(channels, name, scale, offset, start_angle, angle_step, samples)
+    if len(data) < cursor + 2:
+        raise ValueError("falta el contador de canales RSSI")
+    return {
+        "serial_number": serial,
+        "device_status": [status, reserved],
+        "telegram_counter": telegram_count,
+        "scan_counter": scan_count,
+        "sensor_scan_start_us": scan_start,
+        "sensor_transmission_us": transmission,
+        "distance_channels": channels,
+    }
+
+
+async def read_scan(connection: ColaConnection, on_subscribed: Callable[[], None] | None = None) -> Scan:
     while True:
-        telegram = await reader.readuntil(ETX)
+        payload = await connection.receive()
         received_monotonic_ns = time.monotonic_ns()
         received_unix_ns = time.time_ns()
-        _, start, payload = telegram[:-1].rpartition(STX)
-        if not start:
-            continue
-
-        fields = payload.split()
-        if fields[:1] == [b"sFA"]:
-            error = payload.decode("ascii", errors="replace")
+        kind, command, data = split_telegram(payload)
+        if kind == b"sFA":
+            error = payload.hex(" ") if connection.binary else payload.decode("ascii", errors="replace")
             raise CaptureError(f"SOPAS devolvió {error}.")
-        if fields[:2] == [b"sEA", b"LMDscandata"] and fields[2:] != [b"1"]:
-            raise CaptureError("El sensor rechazó la suscripción a LMDscandata.")
-        if len(fields) >= 2 and fields[0] in (b"sSN", b"sRA") and fields[1] == b"LMDscandata":
-            return received_monotonic_ns, received_unix_ns, parse_lmdscandata(fields)
+        if command != b"LMDscandata":
+            continue
+        if kind == b"sEA":
+            status = data if connection.binary else data.strip()
+            if status != connection.flag(True):
+                raise CaptureError("El sensor rechazó la suscripción a LMDscandata.")
+            if on_subscribed is not None:
+                on_subscribed()
+        if kind in (b"sSN", b"sRA"):
+            scan = parse_binary_lmdscandata(data) if connection.binary else parse_lmdscandata(payload.split())
+            return received_monotonic_ns, received_unix_ns, scan
 
 
-async def stop_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def stop_stream(connection: ColaConnection) -> None:
     try:
         async with asyncio.timeout(1):
-            writer.write(STOP_STREAM)
-            await writer.drain()
+            stop = connection.flag(False)
+            await connection.send(b"sEN LMDscandata " + stop)
             # Consume los escaneos en tránsito antes de que el sensor confirme el cierre.
-            while not (await reader.readuntil(ETX)).endswith(STOP_ACK):
+            while await connection.receive() != b"sEA LMDscandata " + stop:
                 pass
-    except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+    except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
         pass
     finally:
-        writer.close()
-        with suppress(OSError, TimeoutError):
-            async with asyncio.timeout(1):
-                await writer.wait_closed()
+        await connection.close()
 
 
 async def sensor_scans(
@@ -177,29 +215,55 @@ async def sensor_scans(
     on_state: Callable[[int], None] | None = None,
 ) -> AsyncGenerator[Scan, None]:
     endpoint = f"{orientation.capitalize()} ({ip}:{port})"
-    waiting_for = "la conexión"
-    writer = None
+    connection = None
+    subscribed = False
+    waiting_for = "la conexión TCP"
     try:
-        async with asyncio.timeout(timeout):
-            reader, writer = await asyncio.open_connection(ip, port)
+        for attempt, binary in enumerate(cola_dialects(port)):
+            waiting_for = "la conexión TCP"
+            async with asyncio.timeout(timeout):
+                reader, writer = await asyncio.open_connection(ip, port)
+            connection = ColaConnection(reader, writer, binary)
+            confirmed = False
+            waiting_for = "una respuesta CoLa"
+            try:
+                if on_state is not None:
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(min(timeout, 0.8)):
+                            state = await connection.read_variable(b"SCdevicestate")
+                        confirmed = True
+                        if state:
+                            with suppress(ValueError):
+                                on_state(state[0] if binary else int(state, 16))
+                async with asyncio.timeout(timeout):
+                    await connection.send(b"sEN LMDscandata " + connection.flag(True))
+                loop = asyncio.get_running_loop()
+                async with asyncio.timeout(timeout if confirmed else min(timeout, 1.5)) as first_read:
+                    def confirm_subscription() -> None:
+                        nonlocal subscribed, waiting_for
+                        if not subscribed:
+                            subscribed = True
+                            waiting_for = "un escaneo"
+                            first_read.reschedule(loop.time() + timeout)
 
-        if on_state is not None:
-            with suppress(TimeoutError, ValueError):
-                async with asyncio.timeout(min(timeout, 0.8)):
-                    state = await read_variable(reader, writer, b"SCdevicestate")
-                if state:
-                    on_state(int(state[0], 16))
+                    first = await read_scan(connection, confirm_subscription)
+                subscribed = True
+                break
+            except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError, ValueError):
+                if attempt or confirmed or subscribed:
+                    raise
+                await connection.close()
+                connection = None
 
-        async with asyncio.timeout(timeout):
-            writer.write(START_STREAM)
-            await writer.drain()
-
+        yield first
         waiting_for = "un escaneo"
         while True:
             async with asyncio.timeout(timeout):
-                scan = await read_scan(reader)
+                scan = await read_scan(connection)
             yield scan
     except TimeoutError as exc:
+        if waiting_for == "una respuesta CoLa":
+            raise CaptureError(f"{endpoint} no confirmó la suscripción CoLa a LMDscandata.", orientation) from exc
         raise CaptureError(f"{endpoint} agotó la espera de {timeout:g} s por {waiting_for}.", orientation) from exc
     except asyncio.IncompleteReadError as exc:
         raise CaptureError(f"{endpoint} cerró la conexión durante la captura.", orientation) from exc
@@ -208,8 +272,11 @@ async def sensor_scans(
     except (CaptureError, OSError) as exc:
         raise CaptureError(f"{endpoint}. {exc}", orientation) from exc
     finally:
-        if writer is not None:
-            await stop_stream(reader, writer)
+        if connection is not None:
+            if subscribed:
+                await stop_stream(connection)
+            else:
+                await connection.close()
 
 
 async def simulate_scans(orientation: str) -> AsyncGenerator[Scan, None]:
@@ -442,7 +509,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ip-vertical", type=IPv4Address, default=DEFAULT_IPS["vertical"], help="IP vertical (%(default)s)")
     parser.add_argument("--ip-horizontal", type=IPv4Address, default=DEFAULT_IPS["horizontal"], help="IP horizontal (%(default)s)")
-    parser.add_argument("--puerto", type=int, default=DEFAULT_PORT, help="puerto TCP CoLa A (%(default)s)")
+    parser.add_argument("--puerto", type=int, default=DEFAULT_PORT, help="puerto TCP CoLa (%(default)s)")
     parser.add_argument("--duracion", type=positive_seconds, help="segundos de captura desde que ambos sensores envían")
     parser.add_argument(
         "--espera", type=positive_seconds, default=DEFAULT_TIMEOUT,
@@ -452,7 +519,7 @@ def main() -> int:
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--postgres", action="store_true", help="carga la captura en PostgreSQL al cerrarla")
     storage.add_argument("--importar-jsonl", type=Path, metavar="ARCHIVO", help="carga una captura JSONL cerrada")
-    storage.add_argument("--descubrir", action="store_true", help="busca sensores SICK y consulta el puerto CoLa A")
+    storage.add_argument("--descubrir", action="store_true", help="busca sensores SICK y verifica sus puertos CoLa")
     args = parser.parse_args()
     if args.importar_jsonl is not None:
         try:
@@ -467,13 +534,12 @@ def main() -> int:
         parser.error("--puerto debe estar entre 1 y 65535")
     if args.descubrir:
         try:
-            devices = discover_sensors(args.puerto, (str(args.ip_vertical), str(args.ip_horizontal)))
+            devices = discover_sensors(args.puerto, (str(args.ip_vertical), str(args.ip_horizontal)), notice=print)
         except OSError as exc:
             print(f"Error de descubrimiento. {exc}", file=sys.stderr)
             return 1
         for device in devices:
-            model = device.model or f"SICK AutoIP, sin identificación CoLa A en TCP {args.puerto}"
-            print(f"{device.ip}  {model}")
+            print(device.describe())
         if not devices:
             print("No se encontraron sensores SICK.")
         return 0
