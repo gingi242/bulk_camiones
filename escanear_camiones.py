@@ -2,8 +2,8 @@
 
 import argparse
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing, suppress
 import csv
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -21,9 +21,8 @@ from threading import Event
 import time
 from typing import TextIO
 
+from sensores_sick import ETX, STX, discover_sensors, read_variable
 
-STX = b"\x02"
-ETX = b"\x03"
 START_STREAM = STX + b"sEN LMDscandata 1" + ETX
 STOP_STREAM = STX + b"sEN LMDscandata 0" + ETX
 STOP_ACK = STX + b"sEA LMDscandata 0" + ETX
@@ -31,6 +30,9 @@ DEFAULT_IPS = {"vertical": "198.168.1.13", "horizontal": "198.168.1.12"}
 DEFAULT_PORT = 2111
 DEFAULT_TIMEOUT = 10
 DEFAULT_OUTPUT = Path("capturas")
+
+Scan = tuple[int, int, dict]
+ScanSource = Callable[[str, str], AsyncGenerator[Scan, None]]
 
 POSTGRES_IMPORT_SQL = r"""
 \encoding UTF8
@@ -122,6 +124,7 @@ def parse_lmdscandata(fields: list[bytes]) -> dict:
 
     return {
         "serial_number": int(fields[4], 16),
+        "device_status": [int(fields[5], 16), int(fields[6], 16)],
         "telegram_counter": int(fields[7], 16),
         "scan_counter": int(fields[8], 16),
         "sensor_scan_start_us": int(fields[9], 16),
@@ -130,7 +133,7 @@ def parse_lmdscandata(fields: list[bytes]) -> dict:
     }
 
 
-async def read_scan(reader: asyncio.StreamReader) -> tuple[int, int, dict]:
+async def read_scan(reader: asyncio.StreamReader) -> Scan:
     while True:
         telegram = await reader.readuntil(ETX)
         received_monotonic_ns = time.monotonic_ns()
@@ -171,14 +174,23 @@ async def sensor_scans(
     ip: str,
     port: int,
     timeout: float,
-    connections: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]],
-) -> AsyncIterator[tuple[int, int, dict]]:
+    on_state: Callable[[int], None] | None = None,
+) -> AsyncGenerator[Scan, None]:
     endpoint = f"{orientation.capitalize()} ({ip}:{port})"
     waiting_for = "la conexión"
+    writer = None
     try:
         async with asyncio.timeout(timeout):
             reader, writer = await asyncio.open_connection(ip, port)
-            connections.append((reader, writer))
+
+        if on_state is not None:
+            with suppress(TimeoutError, ValueError):
+                async with asyncio.timeout(min(timeout, 0.8)):
+                    state = await read_variable(reader, writer, b"SCdevicestate")
+                if state:
+                    on_state(int(state[0], 16))
+
+        async with asyncio.timeout(timeout):
             writer.write(START_STREAM)
             await writer.drain()
 
@@ -195,9 +207,12 @@ async def sensor_scans(
         raise CaptureError(f"{endpoint} envió un telegrama inválido. {exc}", orientation) from exc
     except (CaptureError, OSError) as exc:
         raise CaptureError(f"{endpoint}. {exc}", orientation) from exc
+    finally:
+        if writer is not None:
+            await stop_stream(reader, writer)
 
 
-async def simulate_scans(orientation: str) -> AsyncIterator[tuple[int, int, dict]]:
+async def simulate_scans(orientation: str) -> AsyncGenerator[Scan, None]:
     """Genera perfiles 2D para probar el panel y el guardado sin hardware."""
     start_angle, step, sample_count = -5.0, 0.5, 381
     angles = [math.radians(start_angle + index * step) for index in range(sample_count)]
@@ -251,35 +266,41 @@ async def capture(
     controls: CaptureControls | None = None,
     on_scan: Callable[[dict, bool], None] | None = None,
     demo: bool = False,
+    scan_source: ScanSource | None = None,
 ) -> None:
     if controls is not None and controls.stop_requested.is_set():
         return
     start_ns = time.monotonic_ns()
     both_ready = asyncio.Event()
     receiving = set()
-    connections: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
 
     async def record_sensor(orientation: str, ip: str) -> None:
-        source = simulate_scans(orientation) if demo else sensor_scans(orientation, ip, port, timeout, connections)
-        async for received_ns, unix_ns, scan in source:
-            if controls is not None and controls.stop_requested.is_set():
-                return
-            record = {
-                "sensor": orientation,
-                "ip": None if demo else ip,
-                "received_unix_ns": unix_ns,
-                "elapsed_ns": received_ns - start_ns,
-                **scan,
-            }
-            saved = controls is None or not controls.paused.is_set()
-            if saved:
-                output.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
-                counts[orientation] += 1
-            if on_scan is not None:
-                on_scan(record, saved)
-            receiving.add(orientation)
-            if len(receiving) == len(sensors):
-                both_ready.set()
+        if scan_source is not None:
+            source = scan_source(orientation, ip)
+        else:
+            source = simulate_scans(orientation) if demo else sensor_scans(orientation, ip, port, timeout)
+        async with aclosing(source):
+            async for received_ns, unix_ns, scan in source:
+                if controls is not None and controls.stop_requested.is_set():
+                    return
+                if received_ns < start_ns:
+                    continue
+                record = {
+                    "sensor": orientation,
+                    "ip": None if demo else ip,
+                    "received_unix_ns": unix_ns,
+                    "elapsed_ns": received_ns - start_ns,
+                    **scan,
+                }
+                saved = controls is None or not controls.paused.is_set()
+                if saved:
+                    output.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+                    counts[orientation] += 1
+                if on_scan is not None:
+                    on_scan(record, saved)
+                receiving.add(orientation)
+                if len(receiving) == len(sensors):
+                    both_ready.set()
 
     async def stop_after(seconds: float) -> None:
         await both_ready.wait()
@@ -303,7 +324,6 @@ async def capture(
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(*(stop_stream(reader, writer) for reader, writer in connections))
 
 
 def import_capture(path: Path) -> int:
@@ -366,6 +386,7 @@ def run_session(
     on_scan: Callable[[dict, bool], None] | None = None,
     demo: bool = False,
     postgres: bool = False,
+    scan_source: ScanSource | None = None,
 ) -> CaptureResult:
     counts = dict.fromkeys(sensors, 0)
     saved_path = None
@@ -385,7 +406,7 @@ def run_session(
             try:
                 asyncio.run(capture(
                     sensors, output, counts, port=port, timeout=timeout, duration=duration,
-                    controls=controls, on_scan=on_scan, demo=demo,
+                    controls=controls, on_scan=on_scan, demo=demo, scan_source=scan_source,
                 ))
             except KeyboardInterrupt:
                 interrupted = True
@@ -431,6 +452,7 @@ def main() -> int:
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--postgres", action="store_true", help="carga la captura en PostgreSQL al cerrarla")
     storage.add_argument("--importar-jsonl", type=Path, metavar="ARCHIVO", help="carga una captura JSONL cerrada")
+    storage.add_argument("--descubrir", action="store_true", help="busca sensores SICK y consulta el puerto CoLa A")
     args = parser.parse_args()
     if args.importar_jsonl is not None:
         try:
@@ -443,6 +465,18 @@ def main() -> int:
 
     if not 1 <= args.puerto <= 65535:
         parser.error("--puerto debe estar entre 1 y 65535")
+    if args.descubrir:
+        try:
+            devices = discover_sensors(args.puerto, (str(args.ip_vertical), str(args.ip_horizontal)))
+        except OSError as exc:
+            print(f"Error de descubrimiento. {exc}", file=sys.stderr)
+            return 1
+        for device in devices:
+            model = device.model or f"SICK AutoIP, sin identificación CoLa A en TCP {args.puerto}"
+            print(f"{device.ip}  {model}")
+        if not devices:
+            print("No se encontraron sensores SICK.")
+        return 0
     if args.ip_vertical == args.ip_horizontal:
         parser.error("cada sensor requiere una dirección IP distinta")
 
